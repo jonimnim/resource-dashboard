@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Resource Dashboard
+GenericName=System Monitor
+Comment=System resource graphs and CAVA audio spectrum
+Exec=resource-dashboard
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
