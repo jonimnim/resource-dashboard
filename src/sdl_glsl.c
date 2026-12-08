@@ -118,6 +118,7 @@ static bool update_dashboard_gl(int width, int height, bool changed) {
     bool resized =
         !dashboard_surface || dashboard_surface->w != width || dashboard_surface->h != height;
     if (resized) {
+        dashboard_reset_texture();
         SDL_DestroyRenderer(dashboard_renderer);
         SDL_FreeSurface(dashboard_surface);
         dashboard_surface =

@@ -1,5 +1,8 @@
 #include "sdl_dashboard.h"
 #include "dashboard_metrics.h"
+#include "now_playing.h"
+
+#include <pango/pangocairo.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -33,6 +36,10 @@ static int window_width, window_height;
 static bool dirty = true, menu_open, sample_started, layout_loaded;
 static Uint32 last_sample;
 static const char *spectrum_message;
+static struct now_playing track;
+static SDL_Texture *track_texture;
+static int track_width, track_height;
+static int hovered_control = -1, pressed_control = -1, focused_control = -1;
 static SDL_Point menu_origin, pointer;
 static SDL_Rect menu;
 static int menu_scale, row_height, label_width, slot_width, menu_padding;
@@ -348,10 +355,14 @@ static void toggle_panel(enum dashboard_panel panel) {
     int slot = panel_slot(panel);
     if (slot < 0) {
         panels[panel_count++] = panel;
+        if (panel == DASHBOARD_SPECTRUM)
+            now_playing_start();
     } else {
         panel_count--;
         for (int i = slot; i < panel_count; i++)
             panels[i] = panels[i + 1];
+        if (panel == DASHBOARD_SPECTRUM)
+            now_playing_stop();
     }
     if (panel != DASHBOARD_SPECTRUM) {
         metrics[panel] = (struct dashboard_metric){0};
@@ -370,12 +381,25 @@ bool dashboard_update(SDL_Window *window) {
     if (!layout_loaded) {
         load_layout();
         layout_loaded = true;
+        if (panel_slot(DASHBOARD_SPECTRUM) >= 0)
+            now_playing_start();
+    }
+    char previous_session[sizeof(track.session)];
+    memcpy(previous_session, track.session, sizeof(previous_session));
+    if (now_playing_read(&track)) {
+        if (strcmp(previous_session, track.session) != 0)
+            hovered_control = pressed_control = focused_control = -1;
+        if (focused_control >= 0 && !(track.controls & (1u << focused_control)))
+            focused_control = -1;
+        dashboard_reset_texture();
+        dirty = true;
     }
     int width, height;
     SDL_GetWindowSize(window, &width, &height);
     if (width != window_width || height != window_height) {
         window_width = width;
         window_height = height;
+        hovered_control = pressed_control = -1;
         layout_panels();
     }
 
@@ -394,9 +418,124 @@ bool dashboard_update(SDL_Window *window) {
     return changed;
 }
 
+static SDL_Rect spectrum_region(void) {
+    int slot = panel_slot(DASHBOARD_SPECTRUM);
+    return slot >= 0 ? regions[slot] : (SDL_Rect){0};
+}
+
+struct track_header {
+    SDL_Rect area;
+    SDL_Rect buttons[PLAYBACK_CONTROL_COUNT];
+    int text_width;
+    bool compact, two_lines;
+};
+
+static struct track_header layout_track_header(SDL_Rect region) {
+    struct track_header header = {0};
+    if (!track.source[0] || region.w < 72 || region.h < 65)
+        return header;
+
+    bool stacked = region.w < 230;
+    header.compact = stacked || region.h < 96;
+    header.two_lines = stacked && region.h < 78;
+    int stacked_button = region.h < 105 ? 20 : 24;
+    int button_size = stacked ? min_int(stacked_button, (region.w - 14) / 3) : 34;
+    int gap = 4;
+    int group_width = PLAYBACK_CONTROL_COUNT * (button_size + gap) - gap;
+    int text_height = stacked ? (header.two_lines ? 34 : 46) : (header.compact ? 51 : 66);
+    header.area = region;
+    header.area.h = stacked ? text_height + button_size + 3 : text_height;
+    header.text_width = region.w - (stacked ? 24 : group_width + 30);
+    int x = stacked ? region.x + (region.w - group_width) / 2
+                    : region.x + region.w - group_width - 12;
+    int y = stacked ? region.y + text_height : region.y + (text_height - button_size) / 2;
+    for (int i = 0; i < PLAYBACK_CONTROL_COUNT; i++)
+        header.buttons[i] = (SDL_Rect){x + i * (button_size + gap), y, button_size, button_size};
+    return header;
+}
+
+static int control_at(const struct track_header *header, int x, int y) {
+    SDL_Point point = {x, y};
+    for (int i = 0; i < PLAYBACK_CONTROL_COUNT; i++) {
+        if (SDL_PointInRect(&point, &header->buttons[i]))
+            return i;
+    }
+    return -1;
+}
+
+static bool track_control_enabled(int control) {
+    return control >= 0 && (track.controls & (1u << control));
+}
+
+static bool handle_track_controls(const SDL_Event *event) {
+    struct track_header header = layout_track_header(spectrum_region());
+    if (!header.area.h)
+        return false;
+    if (event->type == SDL_MOUSEMOTION) {
+        int hover = control_at(&header, event->motion.x, event->motion.y);
+        if (hovered_control != hover) {
+            hovered_control = hover;
+            dirty = true;
+        }
+    } else if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT) {
+        int hit = control_at(&header, event->button.x, event->button.y);
+        pressed_control = track_control_enabled(hit) ? hit : -1;
+        if (pressed_control >= 0 || focused_control >= 0) {
+            focused_control = -1;
+            dirty = true;
+        }
+        return hit >= 0;
+    } else if (event->type == SDL_MOUSEBUTTONUP && event->button.button == SDL_BUTTON_LEFT) {
+        int hit = control_at(&header, event->button.x, event->button.y);
+        int pressed = pressed_control;
+        if (pressed >= 0) {
+            if (hit == pressed)
+                now_playing_control(&track, hit);
+            pressed_control = -1;
+            dirty = true;
+            return true;
+        }
+        return hit >= 0;
+    } else if (event->type == SDL_KEYDOWN && !event->key.repeat) {
+        SDL_Keycode key = event->key.keysym.sym;
+        if (key == SDLK_TAB && track.controls) {
+            int step = (event->key.keysym.mod & KMOD_SHIFT) ? -1 : 1;
+            int next = focused_control >= 0 ? focused_control + step
+                                          : (step > 0 ? 0 : PLAYBACK_CONTROL_COUNT - 1);
+            while (next >= 0 && next < PLAYBACK_CONTROL_COUNT && !track_control_enabled(next))
+                next += step;
+            focused_control = next >= 0 && next < PLAYBACK_CONTROL_COUNT ? next : -1;
+            dirty = true;
+            return true;
+        }
+        if (focused_control >= 0 && (key == SDLK_SPACE || key == SDLK_RETURN)) {
+            now_playing_control(&track, focused_control);
+            return true;
+        }
+        if (focused_control >= 0 && key == SDLK_ESCAPE) {
+            focused_control = -1;
+            dirty = true;
+            return true;
+        }
+    } else if (event->type == SDL_WINDOWEVENT &&
+               (event->window.event == SDL_WINDOWEVENT_LEAVE ||
+                event->window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
+        hovered_control = pressed_control = -1;
+        if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            focused_control = -1;
+        dirty = true;
+    }
+    return false;
+}
+
 bool dashboard_handle_event(const SDL_Event *event) {
+    if (event->type == SDL_RENDER_DEVICE_RESET) {
+        dashboard_reset_texture();
+        dirty = true;
+    }
     if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_RIGHT) {
         menu_open = !menu_open;
+        hovered_control = pressed_control = focused_control = -1;
         menu_origin = pointer = (SDL_Point){event->button.x, event->button.y};
         if (menu_open)
             position_menu();
@@ -404,7 +543,7 @@ bool dashboard_handle_event(const SDL_Event *event) {
         return true;
     }
     if (!menu_open)
-        return false;
+        return handle_track_controls(event);
     if (event->type == SDL_MOUSEMOTION) {
         pointer = (SDL_Point){event->motion.x, event->motion.y};
         dirty = true;
@@ -452,12 +591,16 @@ bool dashboard_handle_event(const SDL_Event *event) {
 }
 
 SDL_Rect dashboard_spectrum_rect(void) {
-    int slot = panel_slot(DASHBOARD_SPECTRUM);
-    return slot >= 0 ? regions[slot] : (SDL_Rect){0};
+    SDL_Rect region = spectrum_region();
+    int header = layout_track_header(region).area.h;
+    region.y += header;
+    region.h -= header;
+    return region;
 }
 
 bool dashboard_has_overlay(void) {
-    return menu_open || panel_count != 1 || panels[0] != DASHBOARD_SPECTRUM || spectrum_message;
+    return menu_open || panel_count != 1 || panels[0] != DASHBOARD_SPECTRUM || spectrum_message ||
+           layout_track_header(spectrum_region()).area.h;
 }
 
 void dashboard_set_spectrum_status(const char *status) {
@@ -742,22 +885,150 @@ static void draw_menu(SDL_Renderer *renderer) {
     }
 }
 
+void dashboard_reset_texture(void) {
+    if (track_texture)
+        SDL_DestroyTexture(track_texture);
+    track_texture = NULL;
+}
+
+static void draw_track_line(cairo_t *cr, PangoLayout *layout, PangoFontDescription *font,
+                            const char *line, int y, int size, PangoWeight weight, SDL_Color color) {
+    pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
+    pango_font_description_set_weight(font, weight);
+    pango_layout_set_font_description(layout, font);
+    pango_layout_set_text(layout, line, -1);
+    cairo_set_source_rgb(cr, color.r / 255.0, color.g / 255.0, color.b / 255.0);
+    cairo_move_to(cr, 12, y);
+    pango_cairo_show_layout(cr, layout);
+}
+
+static SDL_Texture *make_track_texture(SDL_Renderer *renderer, const struct track_header *header) {
+    int width = header->area.w, height = header->area.h;
+    SDL_Surface *surface =
+        SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surface)
+        return NULL;
+
+    cairo_surface_t *image = cairo_image_surface_create_for_data(
+        surface->pixels, CAIRO_FORMAT_ARGB32, width, height, surface->pitch);
+    cairo_t *cr = cairo_create(image);
+    bool compact = header->compact;
+    cairo_set_source_rgb(cr, 17 / 255.0, 26 / 255.0, 34 / 255.0);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, border.r / 255.0, border.g / 255.0, border.b / 255.0);
+    cairo_rectangle(cr, 0, height - 1, width, 1);
+    cairo_fill(cr);
+
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = pango_font_description_new();
+    pango_font_description_set_family(font, "Sans");
+    pango_layout_set_width(layout, header->text_width * PANGO_SCALE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+
+    char source[sizeof(track.source) + 16];
+    snprintf(source, sizeof(source), "%s%s", track.source, track.paused ? " · Paused" : "");
+    draw_track_line(cr, layout, font, source, compact ? 4 : 5, 12, PANGO_WEIGHT_SEMIBOLD,
+                    track.paused ? muted : green);
+    char joined[sizeof(track.title) + sizeof(track.artist) + 4];
+    bool has_artist = track.title[0] && track.artist[0];
+    const char *title = track.title[0] ? track.title : track.artist;
+    if (header->two_lines && has_artist) {
+        snprintf(joined, sizeof(joined), "%s · %s", track.title, track.artist);
+        title = joined;
+    }
+    if (title[0]) {
+        draw_track_line(cr, layout, font, title, compact ? 17 : 21, compact ? 14 : 18,
+                        PANGO_WEIGHT_SEMIBOLD, text_color);
+        if (has_artist && !header->two_lines)
+            draw_track_line(cr, layout, font, track.artist, compact ? 32 : 44, compact ? 11 : 13,
+                            PANGO_WEIGHT_NORMAL, muted);
+    }
+
+    pango_font_description_free(font);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_flush(image);
+    cairo_surface_destroy(image);
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
+    SDL_FreeSurface(surface);
+    return texture;
+}
+
+static void draw_control(SDL_Renderer *renderer, SDL_Rect button, int control) {
+    bool enabled = track_control_enabled(control);
+    bool primary = control == PLAYBACK_TOGGLE;
+    if (enabled && pressed_control == control && hovered_control == control)
+        fill(renderer, &button, (SDL_Color){52, 86, 68, 255});
+    else if (enabled && hovered_control == control)
+        fill(renderer, &button, (SDL_Color){44, 63, 76, 255});
+    else if (primary)
+        fill(renderer, &button, (SDL_Color){30, 48, 47, 255});
+
+    if (enabled && focused_control == control) {
+        set_color(renderer, green);
+        SDL_RenderDrawRect(renderer, &button);
+    }
+
+    SDL_Color icon = enabled ? (primary ? green : text_color) : (SDL_Color){101, 120, 132, 255};
+    int x = button.x + button.w / 2;
+    int y = button.y + button.h / 2;
+    if (primary && !track.paused) {
+        SDL_Rect left = {x - 5, y - 5, 3, 10}, right = {x + 2, y - 5, 3, 10};
+        fill(renderer, &left, icon);
+        fill(renderer, &right, icon);
+        return;
+    }
+    int direction = control == PLAYBACK_PREVIOUS ? -1 : 1;
+    set_color(renderer, icon);
+    for (int column = 0; column < 9; column++) {
+        int half = (9 - column) / 2;
+        int px = x + direction * (column - (primary ? 4 : 5));
+        SDL_RenderDrawLine(renderer, px, y - half, px, y + half);
+    }
+    if (!primary) {
+        int bar = x + 5 * direction;
+        SDL_RenderDrawLine(renderer, bar, y - 5, bar, y + 5);
+        SDL_RenderDrawLine(renderer, bar + direction, y - 5, bar + direction, y + 5);
+    }
+}
+
+static void draw_spectrum_panel(SDL_Renderer *renderer, SDL_Rect region) {
+    struct track_header header = layout_track_header(region);
+    SDL_Rect area = header.area;
+    if (area.h) {
+        if (!track_texture || track_width != area.w || track_height != area.h) {
+            dashboard_reset_texture();
+            track_texture = make_track_texture(renderer, &header);
+            track_width = area.w;
+            track_height = area.h;
+        }
+        if (track_texture)
+            SDL_RenderCopy(renderer, track_texture, NULL, &area);
+        for (int i = 0; i < PLAYBACK_CONTROL_COUNT; i++)
+            draw_control(renderer, header.buttons[i], i);
+    }
+    if (spectrum_message) {
+        region.y += area.h;
+        region.h -= area.h;
+        int scale = region.w >= 300 && region.h >= 70 ? 2 : 1;
+        int width = (int)strlen(spectrum_message) * 6 * scale + 16;
+        SDL_Rect notice = {region.x + 6, region.y + 6, min_int(width, region.w - 12),
+                           7 * scale + 12};
+        SDL_RenderSetClipRect(renderer, &region);
+        fill(renderer, &notice, (SDL_Color){17, 26, 34, 255});
+        draw_text(renderer, notice.x + 8, notice.y + 6, scale, notice.w - 16, muted,
+                  spectrum_message);
+        SDL_RenderSetClipRect(renderer, NULL);
+    }
+}
+
 void dashboard_draw(SDL_Renderer *renderer) {
     for (int i = 0; i < panel_count; i++) {
-        if (panels[i] != DASHBOARD_SPECTRUM) {
+        if (panels[i] == DASHBOARD_SPECTRUM)
+            draw_spectrum_panel(renderer, regions[i]);
+        else
             draw_metric(renderer, &regions[i], panels[i]);
-        } else if (spectrum_message) {
-            const SDL_Rect *region = &regions[i];
-            int scale = region->w >= 300 && region->h >= 70 ? 2 : 1;
-            int width = (int)strlen(spectrum_message) * 6 * scale + 16;
-            SDL_Rect notice = {region->x + 6, region->y + 6, min_int(width, region->w - 12),
-                               7 * scale + 12};
-            SDL_RenderSetClipRect(renderer, region);
-            fill(renderer, &notice, (SDL_Color){17, 26, 34, 255});
-            draw_text(renderer, notice.x + 8, notice.y + 6, scale, notice.w - 16, muted,
-                      spectrum_message);
-            SDL_RenderSetClipRect(renderer, NULL);
-        }
     }
     if (panel_count == 0)
         draw_text(renderer, 10, 10, 2, window_width - 20, muted, "Right-click to enable panels");
@@ -781,6 +1052,10 @@ void dashboard_draw(SDL_Renderer *renderer) {
 }
 
 void dashboard_close(void) {
+    now_playing_stop();
+    track = (struct now_playing){0};
+    hovered_control = pressed_control = focused_control = -1;
+    dashboard_reset_texture();
     dashboard_reset_metrics();
     memset(metrics, 0, sizeof(metrics));
     for (size_t i = 0; i < SDL_arraysize(history); i++)

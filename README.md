@@ -14,16 +14,16 @@ A Linux SDL dashboard that puts a live CAVA audio spectrum and system activity i
 - **Memory** shows RAM and swap usage.
 - **Disk** shows read and write throughput.
 - **Network** shows receive and transmit throughput.
-- **Spectrum** shows live audio bars with a choice of CAVA-style shaders.
+- **Spectrum** shows live audio bars with a choice of CAVA-style shaders. When a desktop player exposes an MPRIS session, the header shows the player, track, and artist. A playing session takes priority over a paused session.
 
 The resource graphs keep 60 seconds of history and show up to three processes below each chart. Disk rankings use process I/O counters readable by your user. Network rankings use observable TCP traffic.
 
 ## Install on Linux
 
-You need a C compiler, CMake, pkg-config, SDL2 development headers, and OpenGL development headers. On Debian or Ubuntu:
+You need a C compiler, CMake, pkg-config, and the SDL2, OpenGL, GLib, and Pango development headers. On Debian or Ubuntu:
 
 ```sh
-sudo apt install build-essential cmake pkg-config libsdl2-dev libgl-dev
+sudo apt install build-essential cmake pkg-config libsdl2-dev libgl-dev libglib2.0-dev libpango1.0-dev
 ```
 
 Install [upstream CAVA](https://github.com/karlstav/cava) for the spectrum. The system panels are available without it.
@@ -46,6 +46,7 @@ cmake --install build --prefix "$HOME/.local"
 
 - **Right-click** to open the panel menu. Click a panel name to show or hide it, then click a region number to move it. The green numbers identify the regions while the menu is open.
 - **F11** or **double-click** toggles fullscreen.
+- The Spectrum header has previous, play/pause, and next buttons for the current player. **Tab** and **Shift+Tab** move between available controls. **Enter** or **Space** activates the focused button.
 - **Esc** closes an open menu. **Q** quits.
 
 Panel positions, visibility, and fullscreen are saved between launches. The dashboard imports the layout from the earlier CAVA-based dashboard when that layout is available.
